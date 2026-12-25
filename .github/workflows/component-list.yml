@@ -6,7 +6,7 @@ name: Component list
 # out without a list; attach-component-list.yml then puts the list on the GitHub release.
 #
 # Only what a customer gets with the package is listed. Development tools are not, and neither is
-# what the customer brings: a test framework, the JDK, the Flutter SDK.
+# what the customer brings: a peer or provided library, the JDK, the Flutter SDK. Each list says so.
 
 on:
   workflow_call:
@@ -19,6 +19,10 @@ on:
         description: Only for the test in this repository. A caller lists itself
         type: string
         default: ${{ github.repository }}
+    outputs:
+      artifact-id:
+        description: The uploaded list, for attach-component-list.yml
+        value: ${{ jobs.list.outputs.artifact-id }}
 
 permissions:
   contents: read
@@ -30,6 +34,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,7 +92,9 @@ jobs:
                       "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                       "component": {"type": "library", "bom-ref": purl, "name": name, "version": version, "purl": purl},
                   },
-                  "components": [{"type": "library", "bom-ref": p, "name": n, "version": v, "purl": p} for n, v, p in components],
+                  "components": [{"type": "library", "bom-ref": p, "name": n, "version": v, "purl": p}
+                                 | ({"properties": [{"name": "qualflare:installed-when", "value": when[0]}]} if when and when[0] else {})
+                                 for n, v, p, *when in components],
               }
 
           def npm():
@@ -98,6 +106,7 @@ jobs:
               (work / "package.json").write_text(json.dumps({k: pkg[k] for k in keep if k in pkg}))
               run("npm", "install", "--package-lock-only", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", cwd=work)
               doc = json.loads(run("npm", "sbom", "--package-lock-only", "--legacy-peer-deps", "--sbom-format=cyclonedx", "--sbom-type=library", cwd=work))
+              doc["metadata"]["component"]["name"] = pkg["name"]  # npm 11 writes the name of the folder here
               return doc, list(pkg.get("dependencies", {}))
 
           def maven():
@@ -122,24 +131,32 @@ jobs:
               return document(repo, version, f"pkg:maven/com.qualflare/{repo}@{version}"), []
 
           def pypi():
+              # Python customers get other libraries on another Python version or on Windows, so this
+              # asks for all of them at once. uv has no libraries of its own; its hash is pinned.
               import tomllib
               project = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]
-              run(sys.executable, "-m", "venv", "--without-pip", str(work / "installed"))
-              python = str(work / "installed/bin/python")
-              run(sys.executable, "-m", "pip", "--python", python, "install", "-q", ".")
+              (work / "tool.txt").write_text("uv==0.14.0 --hash=sha256:db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66\n")
               run(sys.executable, "-m", "venv", str(work / "tool"))
-              run(str(work / "tool/bin/pip"), "install", "-q", "cyclonedx-bom==9.0.2")
-              run(str(work / "tool/bin/cyclonedx-py"), "environment", python, "--pyproject", "pyproject.toml",
-                  "--output-format", "JSON", "--output-file", str(work / "list.json"))
+              run(str(work / "tool/bin/pip"), "install", "-q", "--no-deps", "--only-binary=:all:", "--require-hashes", "-r", str(work / "tool.txt"))
+              oldest = re.search(r"\d+\.\d+", project["requires-python"])[0]
+              out = run(str(work / "tool/bin/uv"), "pip", "compile", "pyproject.toml", "--universal", "--python-version", oldest,
+                        "--no-header", "--no-annotate", "--quiet")
+              libraries = []
+              for line in filter(None, map(str.strip, out.splitlines())):
+                  pin, _, when = (part.strip() for part in line.partition(";"))
+                  name, _, version = pin.partition("==")
+                  libraries.append((name, version, f"pkg:pypi/{name}@{version}", when))
               direct = [re.split(r"[^A-Za-z0-9._-]", d, maxsplit=1)[0] for d in project.get("dependencies", [])]
-              return json.loads((work / "list.json").read_text()), direct
+              name, version = project["name"], project["version"]
+              return document(name, version, f"pkg:pypi/{name}@{version}", libraries), direct
 
           def pub():
               run("flutter", "pub", "get")
               out = run("flutter", "pub", "deps", "--json")
               packages = {p["name"]: p for p in json.loads(out[out.index("{"):])["packages"]}
               root = next(p for p in packages.values() if p["kind"] == "root")
-              # What the Flutter SDK brings along is the customer's own, so the walk stops there.
+              # A package that is part of the Flutter SDK is the customer's own and is left out. The SDK
+              # also decides the version of some of the others, so a customer may get another version.
               direct = [n for n, p in packages.items() if p["kind"] == "direct" and p["source"] == "hosted"]
               found, queue = {}, list(direct)
               while queue:
@@ -161,7 +178,12 @@ jobs:
                   sys.exit(f"::error::{repo} now ships third-party parts: {declared + copied + actions}")
               tag = os.environ["GITHUB_REF_NAME"].removeprefix("v") if os.environ["GITHUB_REF_TYPE"] == "tag" else None
               version = tag or run("git", "rev-parse", "HEAD").strip()
-              return document(repo, version, f"pkg:github/qualflare/{repo}@{version}"), []
+              doc = document(repo, version, f"pkg:github/qualflare/{repo}@{version}")
+              if repo == "qualflare-action":
+                  doc["metadata"]["properties"] = [{"name": "qualflare:downloads", "value":
+                      "This action downloads the qf command line tool when it runs. The libraries of qf are listed in the "
+                      ".sbom.json files on its release: https://github.com/Qualflare/qualflare-cli/releases"}]
+              return doc, []
 
           kinds = {"npm": npm, "maven": maven, "gradle": gradle, "pypi": pypi, "pub": pub, "none": none}
           if ecosystem not in kinds:
@@ -182,16 +204,24 @@ jobs:
           if os.environ["GITHUB_REF_TYPE"] == "tag" and version != os.environ["GITHUB_REF_NAME"].removeprefix("v"):
               sys.exit(f"::error::the component list is for {version}, the tag is {os.environ['GITHUB_REF_NAME']}")
 
+          scope = ("The libraries that are installed or shipped with this package, in the versions a customer got on the day "
+                   "of this list. Not listed: development tools, and what the customer brings, such as peer or provided "
+                   "libraries, the JDK and the Flutter SDK.")
+          doc["metadata"].setdefault("properties", []).append({"name": "qualflare:scope", "value": scope})
+
           name = f"{repo}-{version}.cdx.json"
           pathlib.Path("component-list").mkdir()
           pathlib.Path("component-list", name).write_text(json.dumps(doc, indent=2) + "\n")
           lines = [f"**{repo} {version}**, libraries that ship with it: {len(components)}"]
-          lines += [f"- `{c.get('purl') or c['name']}`" for c in components]
+          lines += [f"- `{c.get('purl') or c['name']}`" + "".join(f" when `{p['value']}`" for p in c.get("properties", [])
+                    if p["name"] == "qualflare:installed-when") for c in components]
+          lines += ["", scope]
           print("\n".join(lines))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               summary.write("\n".join(lines) + "\n")
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: component-list${{ inputs.repository != github.repository && format('-{0}', hashFiles('component-list/*')) || '' }}
           path: component-list/

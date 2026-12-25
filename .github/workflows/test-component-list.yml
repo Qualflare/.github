@@ -41,3 +41,21 @@ jobs:
     with:
       ecosystem: ${{ matrix.ecosystem }}
       repository: Qualflare/${{ matrix.repository }}
+
+  # The next job is tried as far as it goes without a release: it changes nothing here.
+  one:
+    name: One list to attach
+    uses: ./.github/workflows/component-list.yml
+    with:
+      ecosystem: npm
+      repository: Qualflare/qualflare-jest
+
+  attach:
+    name: Dry run
+    needs: one
+    permissions:
+      contents: write
+    uses: ./.github/workflows/attach-component-list.yml
+    with:
+      artifact-id: ${{ needs.one.outputs.artifact-id }}
+      dry-run: true
