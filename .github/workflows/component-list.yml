@@ -136,12 +136,18 @@ jobs:
 
           def pub():
               run("flutter", "pub", "get")
-              out = run("flutter", "pub", "deps", "--no-dev", "--json")
-              packages = json.loads(out[out.index("{"):])["packages"]
-              root = next(p for p in packages if p["kind"] == "root")
-              libraries = [(p["name"], p["version"], f"pkg:pub/{p['name']}@{p['version']}")
-                           for p in packages if p["kind"] != "root" and p["source"] == "hosted"]
-              direct = [p["name"] for p in packages if p["kind"] == "direct" and p["source"] == "hosted"]
+              out = run("flutter", "pub", "deps", "--json")
+              packages = {p["name"]: p for p in json.loads(out[out.index("{"):])["packages"]}
+              root = next(p for p in packages.values() if p["kind"] == "root")
+              # What the Flutter SDK brings along is the customer's own, so the walk stops there.
+              direct = [n for n, p in packages.items() if p["kind"] == "direct" and p["source"] == "hosted"]
+              found, queue = {}, list(direct)
+              while queue:
+                  p = packages[queue.pop()]
+                  if p["source"] == "hosted" and p["name"] not in found:
+                      found[p["name"]] = p["version"]
+                      queue += p["dependencies"]
+              libraries = [(n, v, f"pkg:pub/{n}@{v}") for n, v in sorted(found.items())]
               return document(root["name"], root["version"], f"pkg:pub/{root['name']}@{root['version']}", libraries), direct
 
           def none():
