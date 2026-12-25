@@ -1,0 +1,61 @@
+name: Test the component list
+
+# Builds the list for every repository that uses component-list.yml, so that a change here is
+# tried on all of them before one of them releases with it.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { repository: qualflare-appium, ecosystem: npm }
+          - { repository: qualflare-cucumberjs, ecosystem: npm }
+          - { repository: qualflare-cypress, ecosystem: npm }
+          - { repository: qualflare-detox, ecosystem: npm }
+          - { repository: qualflare-jest, ecosystem: npm }
+          - { repository: qualflare-mocha, ecosystem: npm }
+          - { repository: qualflare-playwright, ecosystem: npm }
+          - { repository: qualflare-vitest, ecosystem: npm }
+          - { repository: qualflare-webdriverio, ecosystem: npm }
+          - { repository: qualflare-junit5, ecosystem: maven }
+          - { repository: qualflare-testng, ecosystem: maven }
+          - { repository: qualflare-espresso, ecosystem: gradle }
+          - { repository: qualflare-pytest, ecosystem: pypi }
+          - { repository: qualflare-flutter, ecosystem: pub }
+          - { repository: qualflare-action, ecosystem: none }
+          - { repository: qualflare-ai, ecosystem: none }
+          - { repository: qualflare-tern, ecosystem: none }
+          - { repository: chrome-extension, ecosystem: none }
+    name: ${{ matrix.repository }}
+    uses: ./.github/workflows/component-list.yml
+    with:
+      ecosystem: ${{ matrix.ecosystem }}
+      repository: Qualflare/${{ matrix.repository }}
+
+  # The next job is tried as far as it goes without a release: it changes nothing here.
+  one:
+    name: One list to attach
+    uses: ./.github/workflows/component-list.yml
+    with:
+      ecosystem: npm
+      repository: Qualflare/qualflare-jest
+
+  attach:
+    name: Dry run
+    needs: one
+    permissions:
+      contents: write
+    uses: ./.github/workflows/attach-component-list.yml
+    with:
+      artifact-id: ${{ needs.one.outputs.artifact-id }}
+      dry-run: true
